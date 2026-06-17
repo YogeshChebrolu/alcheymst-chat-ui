@@ -1,26 +1,87 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
+/* ─────────────────────────────────────────────────────────────
+   Agent Console — design tokens
+   Cool charcoal instrument ground + a single warm "alchemical
+   gold" live-signal accent. Sans = the agent's prose, Mono =
+   anything that came off the wire (seq, args, results).
+   ───────────────────────────────────────────────────────────── */
+@theme {
+  --color-bg: #0b0e14;
+  --color-surface: #141925;
+  --color-surface-2: #1b2230;
+  --color-border: #222a3a;
+  --color-text: #e6eaf2;
+  --color-muted: #7e8aa0;
+  --color-gold: #e8b339;
+  --color-tool: #8b93f8;
+  --color-ok: #3fb68b;
+  --color-err: #f2555a;
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+
+  --animate-cursor-blink: cursor-blink 1s step-end infinite;
+  --animate-cursor-pulse: cursor-pulse 1.2s ease-in-out infinite;
+  --animate-status-pulse: status-pulse 1.6s ease-in-out infinite;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+@keyframes cursor-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
   }
 }
 
+@keyframes cursor-pulse {
+  0%,
+  100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes status-pulse {
+  0%,
+  100% {
+    opacity: 0.4;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+html,
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  height: 100%;
+}
+
+body {
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* thin, instrument-like scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
 }
