@@ -1,99 +1,112 @@
-# DECISIONS
+# Decisions
 
-Why the Agent Console is built the way it is. The guiding idea: a real-time
-agent stream is **a distributed-systems problem with a render loop attached**,
-so there is a hard wall between protocol handling and rendering.
+Notes on the main decisions
+
+The app is split so that protocol logic never lives in React. One React-free
+layer works out what's true (order, duplicates, what's been rendered), and the
+components just draw whatever it commits.
 
 ```
-lib/transport/WebSocketClient.ts   Layer 1 — dumb socket + reconnection/backoff
-lib/protocol/orderingBuffer.ts     Layer 2 — seq reorder + dedup (React-free)
-lib/state/reducer.ts               Layer 2 — pure fold of one committed event → state
-lib/state/{AgentStore,TraceStore}  Layer 2/3 — external stores (single source of truth)
-lib/session/AgentSession.ts        orchestrator — protocol obligations live here
-components/**                       Layer 3 — projection only; never touches the socket
+lib/transport/WebSocketClient.ts        the socket + reconnection/backoff
+lib/protocol/orderingBuffer.ts          seq reorder + dedup (no React)
+lib/state/reducer.ts                    applies one committed event to state
+lib/state/AgentStore.ts, TraceStore.ts  the two stores (source of truth)
+lib/session/AgentSession.ts             wires it together; protocol rules live here
+components/**                           rendering only
 ```
 
-The socket never writes React state directly. The DOM is a *projection* of
-committed state, never the state itself.
+Every incoming message goes two places at once: recorded raw for the trace
+(arrival order, so chaos is visible), and pushed through the ordering buffer for
+the chat (committed order).
 
----
+```mermaid
+flowchart LR
+  M[ServerMessage off socket] --> T[record raw to TraceStore]
+  M --> B[OrderingBuffer]
+  B -->|in seq order, deduped| R[reducer] --> S[AgentStore] --> U[React draws committed state]
+```
 
-## 1. `seq` ordering & deduplication — data structure and why
+## 1. Ordering and duplicates - `lib/protocol/orderingBuffer.ts`
 
-`OrderingBuffer` (`lib/protocol/orderingBuffer.ts`) holds two things:
+`OrderingBuffer` keeps one counter, `nextExpectedSeq`, and a `Map` of messages
+that arrived early, `parked`. It releases messages strictly in order; a
+duplicate is just a seq we've already passed.
 
-- `nextExpectedSeq: number`
-- `parked: Map<number, ServerMessage>`
+```mermaid
+flowchart TD
+  A[message arrives] --> B{seq below the counter?}
+  B -->|yes| C[drop: already shown]
+  B -->|no| D[park in Map by seq]
+  D --> E{is the next seq in the Map?}
+  E -->|yes| F[commit it, advance the counter]
+  F --> E
+  E -->|no| G[wait: a gap stalls]
+```
 
-Rules:
+- We use a `Map` because we always look up by exact seq, and the chaos reorder window is tiny (≤ 4), so only a handful are ever parked.
+- When a gap stalls, it never skips. A latency spike isn't a gap (the seq is just late), so we wait for it; a genuinely lost seq is healed by RESUME.
+- `seq` resets to 0 on every `USER_MESSAGE`, so it's per-turn, not global. `AgentSession.sendUserMessage` calls `buffer.reset()` each turn, so a new turn's seq 1 is never mistaken for an old duplicate.
 
-- **Commit strictly contiguously** — only release `seq === nextExpectedSeq`, then increment. Out-of-order messages are parked in the `Map`; each push drains the longest now-contiguous run.
-- **Dedup is free.** Any `seq < nextExpectedSeq` was already committed, so it is dropped. Because we only ever commit contiguously, "already seen" is exactly "below the watermark" — no unbounded `Set` of seen ids is needed.
-- **Why a `Map`** (not a heap or sorted array): O(1) park / dedup / delete, we always pull by exact key so iteration order is irrelevant, and the chaos reorder window is tiny (≤ 4), so the parked set is only ever a handful of entries.
-- **Gaps stall; they do not skip.** A missing `seq` is a hole we refuse to render past. A latency spike is *not* a gap (the seq is in flight, just late), so we wait it out; a genuinely lost seq is healed by `RESUME` (§3), never guessed.
-- **Per-turn scope.** The server resets `seq` to `0` on every `USER_MESSAGE`, so seqs are per-*turn*, not per-session — the spec's "globally ordered" holds only within one turn. We `buffer.reset()` at each turn boundary (`AgentSession.sendUserMessage`), which also scopes dedup to the turn so a fresh turn's `seq: 1` is never mistaken for a stale duplicate.
+Tested in `lib/protocol/orderingBuffer.test.ts`: reversed, gaps, duplicates, a
+shuffled `[1,3,2,2,5,4] → [1,2,3,4,5]`, and the per-turn reset.
 
-Covered by `lib/protocol/orderingBuffer.test.ts`: empty, single, in-order, fully reversed, gap-then-fill, duplicate (committed and uncommitted), a mixed chaotic stream (`[1,3,2,2,5,4] → [1,2,3,4,5]`), and per-turn reset.
+## 2. No layout shift when a tool call interrupts - `lib/state/reducer.ts`, `types.ts`
 
-## 2. Preventing layout shift during tool-call interruptions
+A message body is an ordered list of segments (text runs and tool cards), not
+one string. Each event just edits that list:
 
-A message body is an **ordered `Segment[]`** (text runs interleaved with tool
-cards), never a single string (`lib/state/types.ts`, `lib/state/reducer.ts`):
+```mermaid
+flowchart TD
+  A{event} -->|TOKEN| B[append to the current text run]
+  A -->|TOOL_CALL| C[close the run, push a tool card]
+  A -->|TOOL_RESULT| D[find the card by call_id, mark it done]
+```
 
-- `TOKEN` appends to the trailing text run. `TOOL_CALL` pushes a new tool segment, which **closes** the current text run. `TOOL_RESULT` finds that segment by `call_id` and flips it to *done*. The next `TOKEN` opens a fresh text run *after* the card.
-- **Why this removes reflow:** a closed text run is immutable, so React only ever mounts new nodes *below* it — frozen text physically cannot reflow. A single-string model has no slot for a card mid-text; the card can only sit before/after the whole string, and every token re-renders the entire text node (flicker + reflow).
-- **Structural sharing:** the reducer rebuilds only the active assistant message (all others keep their reference), so `React.memo` repaints only the streaming bubble per token.
-- **CSS:** cards are block elements between inline `whitespace-pre-wrap` text runs; the card grows *downward* (result appended below args) and the next text run sits after it, so `pending → done` never pushes earlier text; no absolute positioning or transforms; segment keys are append-only (never reordered), so nothing remounts.
+The body is a `Segment[]` (`TextSegment` runs interleaved with `ToolSegment`
+cards), not a string, so a tool call can land mid-message without shoving text
+around. A finished `TextSegment` is never touched again — a `ToolSegment` just
+appends after it and grows downward (result under args), so the text above it
+never moves.
 
-## 3. Reconnection state recovery — DOM-consumed vs socket-received
+## 3. Reconnecting cleanly - `WebSocketClient`, `AgentSession`
 
-- `highestProcessedSeq` is the highest seq **committed to the store** (folded into state/DOM) — *not* what arrived off the socket. Events still parked in the reorder buffer do **not** count.
-- `RESUME` reports `highestProcessedSeq`, so the server replays exactly the gap the DOM has not consumed. Reporting "received" would skip events still parked and lose them forever.
-- **`RESUME` is the first frame** on the new socket: the transport fires `onOpen` *before* flushing its outbox (`WebSocketClient`), and the orchestrator sends `RESUME` via `sendNow` there. Any queued `USER_MESSAGE` waits — otherwise it would reset the server's `seq`/history and erase the replay before we asked for it.
-- Replayed events flow back through the **same** `OrderingBuffer`: ones already committed (seq < watermark) are deduped, the rest stitch in seq order — no jumps, no duplicates. Replay is itself clean (the server replays via `rawSend`, bypassing chaos), so the gap heals in order.
-- **"Done" is quiescence, not `STREAM_END`** (which is not guaranteed — §6). A finalize timer resets on every commit: with no drop it waits 12 s (longer than the ≤ 8 s latency spikes) then marks `complete`; with a drop (`turnHadDrop`) it waits 4 s then marks `interrupted`, because the server does not resume the script after a drop.
-- After `RESUME`, a short window suppresses PONGs to the replayed (fossil) PINGs so their stale challenges don't pollute `/log`.
+We track `highestProcessedSeq`, the highest seq actually committed (rendered),
+not just received. On reconnect we send it as `RESUME` and the server replays
+the rest.
 
-## 4. What I'd change for 50 concurrent agent streams (ops dashboard)
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  Note over C,S: streaming… committed up to seq N
+  S--xC: socket drops (1006)
+  C->>S: RESUME(last_seq = N) - first frame
+  S->>C: replay seq > N (clean, bypasses chaos)
+  C->>C: dedup + stitch via OrderingBuffer
+  Note over C: no STREAM_END → interrupted + Retry
+```
 
-- One `OrderingBuffer` + `highestProcessedSeq` **per stream**, keyed by `stream_id`/connection; the orchestrator becomes a registry of per-stream state machines.
-- Move parsing + ordering into a **Web Worker** — 50 × ~30 tok/s ≈ 1,500 msg/s would saturate the main thread; the worker posts committed batches out.
-- **Coalesce commits to animation frames** (one store flush per rAF, not per token) and give each stream its own store slice with selector subscriptions, so a token on stream 7 never re-renders the other 49.
-- **Virtualize** the transcript and trace lists (windowing) — batching/lazy-expansion suffices for one stream, not 50 at once. UI becomes a virtualized grid of compact stream cards; expand one for full detail.
-- Bound memory with a per-stream ring buffer on the trace.
+- `RESUME` goes first, before any queued `USER_MESSAGE` - otherwise that message would reset the server's history and leave nothing to replay. (`WebSocketClient` fires `onOpen` before flushing its outbox; `AgentSession` sends RESUME via `sendNow`.)
+- Replayed events run back through the same `OrderingBuffer`, so already-shown ones are deduped and the rest slot in.
+- `STREAM_END` isn't guaranteed, so "done" is decided by a quiet timer: 12s normally, or 4s after a drop (`turnHadDrop`), which marks the turn `interrupted` since the server won't resume the script.
 
-## 5. What I'd change for 100× longer responses (document generation)
+## Scaling — what we learned
 
-- The trailing text run grows unbounded today; appending to one growing string is O(n) per token → O(n²) over a long document. Fix: **chunk committed text into immutable blocks** (per paragraph/sentence) so each token only touches the tail block.
-- **Virtualize** the transcript — keep the whole document in the store, render only the on-screen window.
-- Incremental, per-block markdown parsing, memoized so settled blocks never re-parse.
-- The trace already batches tokens into one row per run, so it scales as-is; the chat side is what needs block-chunking + windowing.
+Building the single-stream version made it clear where it would have to change
+for more, so two notes on that:
 
-## 6. A failure mode in the protocol itself — the `TOOL_ACK` race (observed)
+- **Many streams at once.** State is keyed to one stream today. We'd give each stream its own `OrderingBuffer` and `highestProcessedSeq` and turn `AgentSession` into a registry of them. With enough streams the per-token work adds up, so parsing and ordering would move into a Web Worker, store updates would batch once per frame instead of per token, and the lists would render only what's on screen.
+- **Much longer responses.** A token is appended to the current `TextSegment`, which is cheap for a chat reply but gets slow once one run grows into a document (the text keeps being recopied). We'd hold committed text as fixed blocks so a new token only touches the last block, and window the transcript. The trace already groups tokens into one row per burst, so that side already holds up.
 
-The server arms a **5-second ACK timer when it *attempts to send* a `TOOL_CALL`**, not when the client receives it (`waitForAck`). In chaos this is unwinnable for a correct client:
+## State: why no Redux
 
-- `chaos.process()` can **buffer the `TOOL_CALL` in the server's own reorder buffer** and return nothing. The server then `await`s the ACK and sends nothing more, so the buffer never reaches its flush size, so the `TOOL_CALL` is **never delivered** — the server is waiting for an ack to a message it is preventing itself from sending. (A latency spike, up to ~8 s vs the 5 s window, is a milder version.)
-- A client that acks **on receipt** — which this one does, once per `call_id`, the earliest physically possible moment — is still logged `TOOL_ACK_TIMEOUT` (`violation`), and its late-but-correct ack then logs `unexpected`.
-- **Observed**, one chaos session via `/log`: **79 `ok` / 4 `violation` / 4 `unexpected`**. Every non-ok entry belonged to one of 4 slow tool calls, each producing a matched `TOOL_ACK_TIMEOUT` + late `TOOL_ACK` for the **same `call_id`**. Not one entry reflected a client error.
-- Rendering survives anyway because `TOOL_CALL.seq < TOOL_RESULT.seq` always holds, so even when the result arrives first on the wire, the ordering buffer commits the call before the result and the segment-by-`call_id` model renders correctly.
+Two plain stores (`AgentStore`, `TraceStore`) read through
+`useSyncExternalStore`. The protocol layer stays outside React so it's testable
+on its own (23 tests, no browser), and keeping the chat and trace in separate
+stores means a token landing in the trace doesn't re-render the chat.
 
-Two sibling hazards we also designed around:
+## Known rough edges
 
-- **`STREAM_END` can vanish on a healthy connection.** At stream end the server flushes its reorder buffer and *then* sends `STREAM_END` back through `process()`, which can buffer it alone (size 1 < 4) and never flush it. So "done" never depends on `STREAM_END` (→ quiescence, §3).
-- **No client-side cancel exists** (only `USER_MESSAGE` / `PONG` / `RESUME` / `TOOL_ACK`). So "Stop" is client-side — freeze the message, ignore the rest of the stream, but keep answering PONG/TOOL_ACK so `/log` stays clean. The only server-side abort is the next `USER_MESSAGE` (which calls `abortStream`).
-
-## State management — and why
-
-No Redux / Zustand / Context-as-store. Two plain TypeScript stores (`AgentStore`, `TraceStore`) consumed through `useSyncExternalStore`:
-
-- The protocol layer must be **React-free** so the state machine is unit-testable without a renderer (it is — 23 tests, no DOM).
-- React is a **projection**; `useSyncExternalStore` is the React-blessed way to subscribe to an external source of truth.
-- **Two** stores so the chat and trace panels re-render independently — a token updating the trace must not re-render the chat, and vice versa. One store (or Context) would couple them.
-- Immutable updates + structural sharing + `React.memo` deliver per-token render locality without a state library.
-
-## Known limitations / deferred
-
-- Trace ↔ chat highlight links by `call_id` (tool cards ↔ `TOOL_CALL`/`TOOL_RESULT`); token-row → text-chunk highlighting is best-effort, since the chat merges tokens into runs with no clean 1:1 mapping.
-- A pending tool card whose turn is interrupted stays visually `pending` under the message-level `interrupted` note (rather than its own "abandoned" state).
-- Virtualization is deliberately not implemented — lazy expansion (context tree) + token batching (trace) already satisfy "remain interactive"; it becomes necessary only at the scales in §4 / §5.
+- The trace ↔ chat highlight links by `call_id`; linking a plain token row to its exact text is best-effort.
+- A pending tool card on an interrupted turn stays `pending` under the interrupted note, with no separate "abandoned" state.
+- No virtualization yet - lazy-expanding the context tree and batching tokens in the trace are enough at this scale; it would only matter for the scaling cases above.

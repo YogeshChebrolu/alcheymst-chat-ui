@@ -1,44 +1,43 @@
 # Agent Console
 
-A Next.js + TypeScript front-end for a context-aware AI agent that streams over
-WebSocket. It treats the agent stream as **a distributed-systems problem with a
-render loop attached**: a React-free protocol layer (a `seq` reorder/dedup
-buffer + a pure reducer feeding two external stores) sits behind a thin
-projection layer, so the UI renders token-by-token, **freezes cleanly** when a
-tool call interrupts mid-sentence, **survives chaos mode** (drops, reordering,
-duplication, latency spikes, corrupt heartbeats), and **recovers state** on
-reconnect via `RESUME` — driven by an explicit state machine, not `useEffect`.
+> ## 🎥 Chaos-mode walkthrough
+> **[▶ Watch the recording](REPLACE_WITH_VIDEO_LINK)**
+>
+> <!-- paste your unlisted YouTube / Loom / mp4 link in the line above -->
 
-Design rationale lives in **[DECISIONS.md](./DECISIONS.md)**.
+A Next.js front end for the streaming agent. Our approach in two sentences: we
+treat the stream as **a distributed-systems problem with a render loop
+attached**, so a **React-free protocol layer** (a `seq` reorder/dedup buffer +
+a pure reducer feeding two external stores) sits behind a thin projection
+layer. That wall is what lets the UI freeze cleanly on a mid-stream tool call
+and recover state on reconnect — driven by an explicit state machine, not
+`useEffect`.
 
----
+**The full reasoning and the protocol failure mode we found — is in
+[DECISIONS.md](./DECISIONS.md).**
 
-## What it does
-
-| Task | Feature | Where |
-|---|---|---|
-| 1 | Token-by-token streaming; tool calls freeze the text and resume with no reflow | `components/chat/*`, `lib/state/reducer.ts` |
-| 2 | Agent trace timeline — every protocol event, token-batched, filter + search, bidirectional highlight with the chat | `components/trace/*`, `lib/state/TraceStore.ts` |
-| 3 | Context inspector — syntax-highlighted tree, snapshot diff (added/removed/changed), history scrubber; lazy so 550 KB stays interactive | `components/context/*`, `lib/context/diff.ts` |
-| 4 | Reconnection with state recovery — exponential backoff, `RESUME`-first, dedup/stitch on replay, heartbeat compliance | `lib/transport/WebSocketClient.ts`, `lib/session/AgentSession.ts` |
-| 5 | Chaos survival — verified clean (`/log`: protocol-compliant through repeated drops) | see [Verifying compliance](#verifying-protocol-compliance) |
-| — | Stop streaming + Retry an interrupted/stopped turn | `components/chat/Composer.tsx`, `AssistantMessage.tsx` |
-
-## Architecture
-
-Three layers, hard wall between protocol and render (details in `DECISIONS.md`):
+## How it's put together
 
 ```
-WebSocketClient ──▶ OrderingBuffer ──▶ reducer ──▶ AgentStore ──▶ React (projection)
-  (dumb socket,      (seq reorder       (pure fold   (single source   (useSyncExternalStore)
-   backoff)           + dedup)           per event)   of truth)
-                                              └──▶ TraceStore (raw wire view, separate store)
+WebSocketClient ─▶ OrderingBuffer ─▶ reducer ─▶ AgentStore ─▶ React (projection)
+  (socket +         (seq reorder      (pure fold  (source of      (useSyncExternalStore)
+   backoff)          + dedup)          per event)  truth)
+                                            └─▶ TraceStore (raw wire view, separate store)
 ```
 
-The same `ServerMessage` goes **two places at once**: recorded raw into the
-trace in *arrival* order (so chaos is visible), and pushed through the ordering
-buffer for the chat in *committed* order. The gap between them is where the
-buffer corrects reordering, dedup, and gaps.
+The one idea worth calling out: the same `ServerMessage` goes **two places at
+once** — raw into the trace in *arrival* order (so chaos is visible), and
+through the ordering buffer into the chat in *committed* order. Every hard
+problem (reorder, dedup, resume, freeze-on-tool-call) lives in that React-free
+middle; React only ever renders committed state.
+
+**Decisions we'd flag** (depth in [DECISIONS.md](./DECISIONS.md)):
+
+- `seq` is **per-turn, not global** — the server resets it on every message, so the buffer resets each turn and dedup is turn-scoped.
+- `RESUME` reports the highest **committed** seq (what the DOM consumed), not what the socket received — so we recover exactly the gap, with no loss and no duplicates.
+- A message body is a **segment list, not a string** — text runs and tool cards interleave, so a mid-stream tool call causes **zero reflow**.
+- **`STREAM_END` isn't guaranteed** (chaos can swallow it), so "done" is decided by quiescence; a drop finalizes as `interrupted` + retry, because the server can't resume generation after a drop.
+- The **`TOOL_ACK` timeout is a race in the protocol itself** — the server's 5s timer starts before chaos has even delivered the tool call. Observed in one chaos run: `79 ok / 4 violation / 4 unexpected`, every violation paired with a late ack for the *same* `call_id`.
 
 ## State machines
 
@@ -73,97 +72,14 @@ stateDiagram-v2
     stopped --> [*]: Retry → new turn
 ```
 
-## Running it
-
-**Prerequisites:** Node 20+, and Docker (for the provided `agent-server`).
-
-### 1. Start the agent-server
+## Running
 
 ```bash
-# Docker (provided, unmodified)
+# 1. backend (provided, unmodified) — built once, then run
 docker build -t agent-server ./agent-server
-docker run -p 4747:4747 agent-server                 # normal mode
-docker run -p 4747:4747 agent-server --mode chaos    # chaos mode
+docker run -p 4747:4747 agent-server --mode chaos     # or: --mode normal
 
-# or locally
-cd agent-server && npm install && npm run build
-npm start                    # normal mode
-npm start -- --mode chaos    # chaos mode
+# 2. this app
+cd alchemyst-chat-ui
+npm install && npm run build && npm run start          # http://localhost:3000
 ```
-
-### 2. Run the Agent Console
-
-```bash
-cd chat-ui
-npm install
-npm run build
-npm run start        # production (http://localhost:3000)
-# or: npm run dev    # development
-```
-
-Open **http://localhost:3000**. No environment variables are required — the
-WebSocket URL defaults to `ws://localhost:4747/ws`. Override if needed:
-
-```bash
-NEXT_PUBLIC_AGENT_WS_URL=ws://localhost:4747/ws
-```
-
-**Try:** `summarize the Q3 report` (tool call mid-stream), `analyze the
-correlation` (two tool calls), `look up the SLA docs` (tool call before any
-tokens), `schema` (550 KB context → open the **Context** tab), `long detailed
-document` (long stream). Toggle the inspector panel with the header icon.
-
-## Verifying protocol compliance
-
-The server records every client frame at `GET /log` with a `verdict`. After a
-session:
-
-```bash
-# verdict + type breakdown
-curl -s http://localhost:4747/log | python3 -m json.tool
-```
-
-```powershell
-# PowerShell
-$l = Invoke-RestMethod http://localhost:4747/log
-$l | Group-Object verdict | Format-Table Name, Count -AutoSize
-```
-
-Expect the overwhelming majority `ok` (PONGs including empty-challenge corrupt
-pings, TOOL_ACKs, RESUMEs). The one non-`ok` that can appear despite a correct
-client is `TOOL_ACK_TIMEOUT` — a **protocol race**, documented in
-[DECISIONS.md §6](./DECISIONS.md).
-
-## Chaos mode
-
-Each connection rolls a random chaos profile; `dropAfterMessages` is `null`
-~50% of the time (no drop). To exercise reconnection + `RESUME` recovery:
-refresh until the server console prints a non-null `dropAfterMessages`, then
-send `long detailed document` (longest script → guaranteed mid-stream drop).
-The reconnection banner appears, the trace shows `→ RESUME last_seq N`, and the
-gap is replayed before the turn finalizes as `interrupted` (the server does not
-resume the script — see DECISIONS.md §3/§6).
-
-## Tech & constraints
-
-- **Next.js 16** (App Router) · **React 19** · **TypeScript strict** (zero `any`) · **Tailwind v4** · **Geist** Sans/Mono · `lucide-react` icons.
-- **No AI chat / streaming libraries** — the streaming renderer, reorder buffer, and diff engine are built from scratch.
-- Production-buildable with `npm install && npm run build && npm run start`; no manual steps, no required env vars.
-
-## Tests
-
-```bash
-npm test        # vitest run
-```
-
-23 tests covering the two pure engines: the `OrderingBuffer` (empty, single,
-reversed, gap-fill, duplicates, chaotic stream, per-turn reset) and the JSON
-`diff` engine (deep-equal, added/removed/changed, arrays, summaries).
-
-## Screenshots
-
-> Captured in **normal mode**. _(Add images under `chat-ui/screenshots/`.)_
-
-| Streamed response with a tool call | Trace timeline | Context inspector (diff) |
-|---|---|---|
-| ![Streaming with tool call](./screenshots/streaming.png) | ![Trace timeline](./screenshots/trace.png) | ![Context diff](./screenshots/context-diff.png) |
