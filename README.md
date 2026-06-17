@@ -1,9 +1,9 @@
 # Agent Console
 
-> ## 🎥 Chaos-mode walkthrough
-> **[▶ Watch the recording](REPLACE_WITH_VIDEO_LINK)**
->
-> <!-- paste your unlisted YouTube / Loom / mp4 link in the line above -->
+## 🎥 Chaos-mode walkthrough
+
+<video src="https://github.com/user-attachments/assets/84a5d0c9-6671-46e8-bccb-8adc30103801" controls width="100%"></video>
+
 
 A Next.js front end for the streaming agent. Our approach in two sentences: we
 treat the stream as **a distributed-systems problem with a render loop
